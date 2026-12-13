@@ -33,7 +33,7 @@ def build_markdown_report(company_name, opportunities):
     lines += [
         "---",
         "_Built with a scraper + LLM pipeline that mines public reviews for recurring "
-        "complaint patterns and scores them by frequency and severity._",
+        "complaint patterns and scores them by frequency, sentiment, urgency and impact._",
     ]
     return "\n".join(lines)
 

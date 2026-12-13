@@ -1,16 +1,53 @@
-# Review Opportunity Dashboard
+# Customer Voice Dashboard
 
-Pulls reviews of one or more companies (currently **Meesho** and **Paytm**), tags sentiment and complaint patterns with Claude,
-scores the recurring pain points, and generates product-opportunity
-hypotheses — plus a one-pager report you can use as a cold-email hook.
+Pulls Play Store reviews for **Meesho** and **Paytm** (plus **Flipkart** and **PhonePe** as
+competitors), tags each review with an LLM, ranks pain points, and shows 13 product KPIs with
+threshold alerts in a React + D3 dashboard served by a FastAPI backend on Vercel.
 
 ## Architecture
 
-1. **Collection** — `src/scrapers/play_store.py` (Play Store reviews; App Store/Reddit/Trustpilot can be added the same way)
-2. **Tagging** — `src/pipeline/tag_reviews.py` (sentiment + complaint category via Claude Haiku)
-3. **Opportunity mining** — `src/pipeline/generate_opportunities.py` (scores clusters, generates gap → product hypotheses via Claude Sonnet)
-4. **Dashboard** — `dashboard/app.py` (trends, complaint breakdown, opportunity shortlist, raw data)
-5. **Report generator** — `src/pipeline/generate_report.py` (one-pager + email-ready snippet per company)
+```
+GitHub Actions (daily)                         Vercel
+  scrape -> tag -> score -> report             React + D3 (web/src)  ->  FastAPI (web/api/index.py)
+              \                                                              |
+               +-------------> Supabase Postgres <---------------------------+
+```
+
+1. **Collection**: `src/scrapers/play_store.py` pulls the newest reviews per app (`REVIEWS_PER_RUN`),
+   including thumbs-up count, app version and developer reply. Re-runs refresh those fields and never duplicate reviews.
+2. **Tagging**: `src/pipeline/tag_reviews.py` asks the LLM (Gemini by default) for sentiment, a -1 to 1
+   sentiment score, one complaint category, urgency 0-3, churn intent and any competitor mentioned.
+   Every value is validated before it's stored.
+3. **Ranking**: `src/pipeline/generate_opportunities.py` scores each category on
+   **Frequency × Sentiment × Urgency × Impact** (log-scaled frequency, small-sample shrinkage,
+   thumbs-up plus a business weight for impact), then writes a product brief for the top 5.
+4. **API**: `web/api/index.py` (FastAPI) computes the KPIs and alerts and serves reviews. Docs at `/api/docs`.
+5. **Dashboard**: `web/src` (React + D3): KPI tiles, alerts, rating trend, pain-point matrix,
+   category table, ranked opportunities, rating by app version, competitor comparison, review explorer.
+6. **Report**: `src/pipeline/generate_report.py` writes a one-pager per company.
+
+The original Streamlit dashboard (`dashboard/app.py`) still works against the same database.
+
+### KPIs
+
+| Group | KPI | Alert when |
+|---|---|---|
+| Health | Average rating | drops 0.3+ stars vs the previous period |
+| Health | Negative review share | above 20%, or up 5 points |
+| Health | Net Rating Score (% 4-5 star minus % 1-2 star) | below 0 |
+| Health | 1-star share | above 15% (tile turns amber) |
+| Issues | Complaint rate | |
+| Issues | Top rising issue | a category's share doubles (min 5 reviews) |
+| Issues | Trust incidents (fraud, money, account access) | above 3% |
+| Issues | High-urgency reviews (urgency 2-3) | above 10% (tile turns amber) |
+| Issues | Churn-intent reviews | above 5% |
+| Releases & response | Rating on the newest app version | 0.5+ stars below the previous version |
+| Releases & response | Agreement-weighted complaint rate | |
+| Releases & response | Reply rate on 1-2 star reviews, median reply time | below 30% |
+| Competition | Complaint gap vs competitors in the same domain | |
+
+Each period counts back from the app's newest review and is compared with the period before it.
+Alerts need a minimum number of reviews so a couple of angry reviews can't trigger one.
 
 ## Setup
 
@@ -49,6 +86,16 @@ python -m src.pipeline.generate_report        # step 5: report + email snippet
 The report and email snippet land in `data/reports/`.
 
 ### 5. View the dashboard
+
+React dashboard (needs Node 18+):
+```bash
+cd web
+pip install -r requirements.txt
+DATABASE_URL=... uvicorn api.index:app --port 8000   # terminal 1
+npm install && npm run dev                           # terminal 2, open http://localhost:5173
+```
+
+Or the original Streamlit version:
 ```bash
 streamlit run dashboard/app.py
 ```
@@ -100,39 +147,21 @@ and uploads the generated report as an artifact. To enable it:
 Once those secrets are set, you can trigger the workflow manually from the
 Actions tab or wait for the scheduled run.
 
-### Deploying the dashboard to Vercel (container)
+### Deploying the React dashboard to Vercel
 
-This repo includes a `Dockerfile` and `vercel.json` so you can deploy the
-Streamlit dashboard on Vercel using a container deployment. Vercel will build
-the Docker image and run the container.
+The `web/` folder is a self-contained Vercel project: Vite builds the React app and
+`web/api/index.py` runs as a Python serverless function (`web/vercel.json` routes `/api/*` to it).
 
-1. Connect your GitHub repo to Vercel (https://vercel.com/new) and choose this
-  repository.
-2. In the Project Settings → Environment Variables, add the same secrets used
-  by the pipeline: `DATABASE_URL`, `LLM_PROVIDER`, `GEMINI_API_KEY`, and optionally `GEMINI_MODEL`.
-3. Deploy — Vercel will build the Docker image. The container runs Streamlit
-  and binds to the port provided by Vercel.
+1. In Vercel, import this GitHub repo and set **Root Directory** to `web`.
+2. In Project Settings → Environment Variables, add `DATABASE_URL`: the same Supabase
+   session-pooler URL the pipeline uses.
+3. Deploy. Every push to `main` redeploys.
 
-Notes:
-- Vercel runs containers for short-lived serverless deployments; for heavier
-  or long-running Streamlit workloads you may prefer Render/Heroku/Streamlit
-  Community Cloud which are more suited to long-lived web processes.
-- If you encounter build issues, check the Vercel build logs and increase the
-  image build resources or switch to a different host.
+The API only reads data. Responses are cached at Vercel's edge for 5 minutes.
 
-Lightweight Vercel alternative (recommended if Docker unsupported)
-
-If Vercel cannot build containers for your account, you can host the
-Streamlit server elsewhere (Render, Streamlit Community Cloud) and use Vercel
-only for the public site. This repository includes a small serverless
-function at `api/index.js` that returns a single-page app embedding the
-external Streamlit URL via an iframe. To use it:
-
-1. Deploy your Streamlit app on Render or Streamlit Community Cloud and note its public URL.
-2. In Vercel Project Settings → Environment Variables add `STREAMLIT_URL` with that public URL.
-3. Deploy the Vercel project — visiting the Vercel URL will show the embedded dashboard.
-
-This approach serves the public website from Vercel while the Streamlit process runs on a host suited for long-lived containers.
+The pipeline turns on Row Level Security for the three tables, which closes Supabase's public REST
+API to them. The pipeline, the FastAPI backend and Streamlit connect as the database owner, so
+they're unaffected.
 
 ## Choosing which companies to analyze
 
@@ -141,7 +170,7 @@ Set `TARGET_APPS` in `.env` and at the top of
 `Name|play.store.id|domain` entries:
 
 ```
-TARGET_APPS=Meesho|com.meesho.supply|ecommerce;Paytm|net.one97.paytm|fintech
+TARGET_APPS=Meesho|com.meesho.supply|ecommerce;Paytm|net.one97.paytm|fintech;Flipkart|com.flipkart.android|ecommerce;PhonePe|com.phonepe.app|fintech
 ```
 
 Every pipeline step loops over all of them, and the dashboard has a company

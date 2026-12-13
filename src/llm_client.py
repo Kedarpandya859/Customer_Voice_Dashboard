@@ -6,6 +6,8 @@ Thin wrapper so the pipeline can run on whichever LLM provider is set in
 Switch to Anthropic later (e.g. once you have credits) just by changing
 LLM_PROVIDER=anthropic in .env - nothing else in the pipeline changes.
 """
+import time
+
 from src.config import (
     LLM_PROVIDER,
     GEMINI_API_KEY,
@@ -66,13 +68,32 @@ def _call_anthropic(prompt, tier, max_tokens):
     return response.content[0].text
 
 
-def call_llm(prompt, tier="fast", max_tokens=2000):
-    """tier: 'fast' for bulk tagging, 'strong' for opportunity reasoning.
-    Only affects which Anthropic model is used - Gemini's free tier only
-    exposes Flash, so it uses the same model for both.
-    """
+# Errors worth retrying: rate limits and temporary overloads.
+_RETRYABLE = ("429", "503", "500", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "overloaded", "rate limit", "timed out")
+_BACKOFF_SECONDS = (5, 20, 45)
+
+
+def _call_once(prompt, tier, max_tokens):
     if LLM_PROVIDER == "gemini":
         return _call_gemini(prompt)
     elif LLM_PROVIDER == "anthropic":
         return _call_anthropic(prompt, tier, max_tokens)
     raise ValueError(f"Unknown LLM_PROVIDER: {LLM_PROVIDER!r}. Use 'gemini' or 'anthropic'.")
+
+
+def call_llm(prompt, tier="fast", max_tokens=2000):
+    """tier: 'fast' for bulk tagging, 'strong' for opportunity reasoning.
+    Only affects which Anthropic model is used - Gemini's free tier only
+    exposes Flash, so it uses the same model for both.
+
+    Retries rate-limit and overload errors with exponential backoff.
+    """
+    for attempt, wait in enumerate((0,) + _BACKOFF_SECONDS):
+        if wait:
+            print(f"  LLM busy, retrying in {wait}s (attempt {attempt + 1})")
+            time.sleep(wait)
+        try:
+            return _call_once(prompt, tier, max_tokens)
+        except Exception as e:
+            if attempt == len(_BACKOFF_SECONDS) or not any(k.lower() in str(e).lower() for k in _RETRYABLE):
+                raise

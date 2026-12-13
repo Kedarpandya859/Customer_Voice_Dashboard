@@ -7,8 +7,11 @@ on:
 
 env:
   # Apps to analyze: Name|play.store.id|domain, separated by ";".
+  # Flipkart and PhonePe are scraped as competitors for the comparison KPI.
   # Not secret, so it lives here rather than in repo secrets.
-  TARGET_APPS: 'Meesho|com.meesho.supply|ecommerce;Paytm|net.one97.paytm|fintech'
+  TARGET_APPS: 'Meesho|com.meesho.supply|ecommerce;Paytm|net.one97.paytm|fintech;Flipkart|com.flipkart.android|ecommerce;PhonePe|com.phonepe.app|fintech'
+  # Newest reviews pulled per app per run.
+  REVIEWS_PER_RUN: '300'
 
 jobs:
   run-pipeline:

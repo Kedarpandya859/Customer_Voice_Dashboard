@@ -1,6 +1,6 @@
 """
-Tags un-tagged reviews with sentiment + complaint category using an LLM.
-Runs on Gemini's free tier by default (see LLM_PROVIDER in .env).
+Tags each review with sentiment, complaint category, urgency and churn intent
+using an LLM. Runs on Gemini's free tier by default (see LLM_PROVIDER in .env).
 
 Run directly:
     python -m src.pipeline.tag_reviews
@@ -16,28 +16,50 @@ BATCH_SIZE = 15
 SLEEP_BETWEEN_BATCHES = 4  # keeps well within free-tier requests-per-minute limits
 
 
-def build_prompt(batch, taxonomy):
+def build_prompt(batch, taxonomy, app_name="the app"):
     numbered = "\n".join(f"{i + 1}. (id={r[0]}, rating={r[2]}) {r[1][:500]}" for i, r in enumerate(batch))
     categories = ", ".join(taxonomy)
-    return f"""You are tagging app store reviews for sentiment and complaint category.
+    return f"""You are tagging Play Store reviews of {app_name} for its product team. Reviews may mix Hindi and English.
 
-Categories: {categories}
-
-For each review below, return its sentiment (positive, negative, or neutral) and the
-single best-fitting complaint category. If a review isn't a complaint, still pick the
-closest category, or "other" if nothing fits.
+For each review return:
+- sentiment: "positive", "negative" or "neutral"
+- sentiment_score: a number from -1 (furious) to 1 (delighted); 0 is neutral
+- complaint_category: the single best fit from: {categories}
+  Use "other" for praise, vague comments, or anything that fits no category.
+- urgency: an integer 0-3
+    0 = no problem, praise, or a feature request
+    1 = annoyance (slow, ads, confusing screen)
+    2 = blocked from finishing a task (can't pay, can't order, OTP not arriving)
+    3 = money lost, account blocked or locked, fraud, or a safety issue
+- churn_intent: true only if the user says they have left or are leaving
+  (uninstalled, deleting the app or account, switching to another app, never using it again).
+  A threat such as "will uninstall if not fixed" also counts. Otherwise false.
+- competitor: the name of a competing app (not {app_name}) that the user mentions, or null
 
 Reviews:
 {numbered}
 
 Respond ONLY with a JSON array, no other text, in this exact format:
-[{{"id": <review id>, "sentiment": "...", "complaint_category": "..."}}, ...]
+[{{"id": <review id>, "sentiment": "...", "sentiment_score": 0.0, "complaint_category": "...",
+  "urgency": 0, "churn_intent": false, "competitor": null}}, ...]
 """
 
 
-def _clean_tags(tags, batch, taxonomy):
-    """Keep only well-formed tags for ids in this batch. Reviews the LLM
-    skipped get tagged neutral/"other" so the loop can't spin on them forever."""
+def _default_tag(rid):
+    return {
+        "id": rid,
+        "sentiment": "neutral",
+        "sentiment_score": 0.0,
+        "complaint_category": "other",
+        "urgency": 0,
+        "churn_intent": False,
+        "competitor_mentioned": None,
+    }
+
+
+def _clean_tags(tags, batch, taxonomy, app_name=""):
+    """Keep only well-formed values for ids in this batch. Reviews the LLM
+    skipped get a neutral default so the loop can't spin on them forever."""
     by_id = {r[0] for r in batch}
     good = {}
     for t in tags if isinstance(tags, list) else []:
@@ -47,27 +69,44 @@ def _clean_tags(tags, batch, taxonomy):
             continue
         if rid not in by_id:
             continue
-        cat = t.get("complaint_category")
-        sentiment = t.get("sentiment")
-        good[rid] = {
-            "id": rid,
-            "sentiment": sentiment if sentiment in ("positive", "negative", "neutral") else "neutral",
-            "complaint_category": cat if cat in taxonomy else "other",
-        }
+        tag = _default_tag(rid)
+
+        if t.get("sentiment") in ("positive", "negative", "neutral"):
+            tag["sentiment"] = t["sentiment"]
+        try:
+            tag["sentiment_score"] = max(-1.0, min(1.0, float(t.get("sentiment_score"))))
+        except (TypeError, ValueError):
+            tag["sentiment_score"] = {"positive": 0.6, "negative": -0.6}.get(tag["sentiment"], 0.0)
+
+        if t.get("complaint_category") in taxonomy:
+            tag["complaint_category"] = t["complaint_category"]
+        try:
+            tag["urgency"] = max(0, min(3, int(t.get("urgency"))))
+        except (TypeError, ValueError):
+            pass
+        churn = t.get("churn_intent")
+        tag["churn_intent"] = churn is True or (isinstance(churn, str) and churn.lower() == "true")
+        competitor = t.get("competitor")
+        if isinstance(competitor, str):
+            c = competitor.strip()
+            own = app_name.lower()
+            if c and c.lower() not in ("null", "none") and not (own and (own in c.lower() or c.lower() in own)):
+                tag["competitor_mentioned"] = c[:60]
+        good[rid] = tag
     for rid in by_id:
-        good.setdefault(rid, {"id": rid, "sentiment": "neutral", "complaint_category": "other"})
+        good.setdefault(rid, _default_tag(rid))
     return list(good.values())
 
 
-def tag_batch(batch, taxonomy):
-    prompt = build_prompt(batch, taxonomy)
-    text = call_llm(prompt, tier="fast", max_tokens=2000).strip()
+def tag_batch(batch, taxonomy, app_name="the app"):
+    prompt = build_prompt(batch, taxonomy, app_name)
+    text = call_llm(prompt, tier="fast", max_tokens=3000).strip()
     if text.startswith("```"):
         text = text.strip("`")
         if "\n" in text:
             text = text.split("\n", 1)[1]
         text = text.replace("json", "", 1).strip()
-    return _clean_tags(json.loads(text), batch, taxonomy)
+    return _clean_tags(json.loads(text), batch, taxonomy, app_name)
 
 
 def run_for(conn, target):
@@ -83,7 +122,7 @@ def run_for(conn, target):
         if not batch:
             break
         try:
-            tagged = tag_batch(batch, taxonomy)
+            tagged = tag_batch(batch, taxonomy, target["name"])
             update_review_tags(conn, tagged)
             total_tagged += len(tagged)
             print(f"[{target['name']}] Tagged {len(tagged)} reviews (running total: {total_tagged})")

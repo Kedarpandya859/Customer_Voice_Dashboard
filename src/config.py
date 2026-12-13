@@ -55,7 +55,29 @@ TAXONOMIES = {
 # Backwards-compatible alias: the e-commerce taxonomy.
 COMPLAINT_TAXONOMY = TAXONOMIES["ecommerce"]
 
-DEFAULT_TARGET_APPS = "Meesho|com.meesho.supply|ecommerce;Paytm|net.one97.paytm|fintech"
+# Meesho and Paytm are the apps we analyze; Flipkart and PhonePe are their
+# closest competitors, scraped so the dashboard can compare complaint rates.
+DEFAULT_TARGET_APPS = (
+    "Meesho|com.meesho.supply|ecommerce;Paytm|net.one97.paytm|fintech;"
+    "Flipkart|com.flipkart.android|ecommerce;PhonePe|com.phonepe.app|fintech"
+)
+
+# How many of the newest Play Store reviews to pull per app on each run.
+REVIEWS_PER_RUN = int(os.getenv("REVIEWS_PER_RUN", "300"))
+
+# Business weight per complaint category (0-1), used in the Impact factor of
+# the opportunity score. These are product judgment calls, not learned values:
+# money, fraud and account access hurt more than a slow screen.
+CATEGORY_WEIGHTS = {
+    "ecommerce": {
+        "seller_fraud": 1.0, "refund_issues": 0.9, "delivery_delay": 0.8,
+        "product_quality": 0.8, "customer_support": 0.6, "pricing": 0.5, "app_bugs_ux": 0.5,
+    },
+    "fintech": {
+        "fraud_security": 1.0, "payment_failures": 1.0, "kyc_account_blocks": 0.9,
+        "refund_issues": 0.9, "fees_charges": 0.6, "customer_support": 0.6, "app_bugs_ux": 0.5,
+    },
+}
 
 
 def _parse_targets(spec):
