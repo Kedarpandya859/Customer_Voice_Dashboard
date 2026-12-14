@@ -57,3 +57,17 @@ jobs:
         with:
           name: opportunity-report
           path: data/reports/
+
+  # GitHub turns off scheduled workflows after 60 days with no commits to the repo.
+  # Re-enabling this workflow through the API every day resets that timer, without
+  # making commits (so history stays clean and Vercel doesn't redeploy).
+  # Separate job so it still runs on days the pipeline fails.
+  keepalive:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the daily schedule enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/pipeline.yml/enable"
